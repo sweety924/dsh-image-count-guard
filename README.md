@@ -1,7 +1,5 @@
 # dsh-image-count-guard
 
-
-
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 A fallback plugin for DSH visual-model sessions that hit an image-count limit.
