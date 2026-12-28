@@ -1,8 +1,8 @@
 {
   "name": "dsh-image-count-guard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "engines": {
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "dsh": "^0.4.0-rc.1"
   },
   "description": "Recover a DSH visual-model session when an upstream gateway rejects a request for carrying too many images: offload the oldest image occurrences to text placeholders and retry the step.",
   "type": "module",
@@ -40,7 +40,8 @@
     "url": "https://github.com/MacilyDots/dsh-image-count-guard/issues"
   },
   "scripts": {
-    "test": "node --test test/guard.test.mjs"
+    "test": "node --test test/guard.test.mjs",
+    "test:runtime": "node test/runtime-integration.mjs"
   },
   "dsh": {
     "bundle": {

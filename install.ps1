@@ -1,11 +1,16 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     把 dsh-image-count-guard 装进 DSH profile（幂等，可反复运行）。
 
 .DESCRIPTION
-    手工改 profile 的三处声明并复制 node_modules 副本，**不跑 pnpm install**
-    （pnpm install 会顺带升级其它 ^ 范围依赖）：
+    优先走 DSH 官方安装路径：在 DSH 里用 Plugins → Add plugin（或
+    `plugin_manager` install_bundle）安装本目录的绝对路径，插件管理器会写入
+    profile 并完成激活，无需重启。
+
+    本脚本保留为备用路径（例如离线或插件管理器不可用时）：手工改 profile 的
+    三处声明并复制 node_modules 副本，**不跑 pnpm install**（pnpm install 会
+    顺带升级其它 ^ 范围依赖）：
       1. <profile>\package.json 的 dependencies 加 file: 依赖；
       2. 同文件 dsh.profile.bundles 加插件名；
       3. <profile>\pnpm-lock.yaml 补 importers / packages / snapshots 三处；
@@ -46,7 +51,7 @@ $AbsDir     = $PluginDir -replace '\\', '/'
 $Spec       = "file:$AbsDir"
 $Dest       = Join-Path $ProfileDir "node_modules\$Plugin"
 $BackupRoot = Join-Path $PluginDir '.backup'
-$CopyItems  = @('src', 'package.json', 'cordis.patch.yml', 'README.md')
+$CopyItems  = @('src', 'tools', 'test', 'package.json', 'cordis.patch.yml', 'README.md', 'README.zh-CN.md')
 
 function Step([string]$m) { Write-Host "[install] $m" -ForegroundColor Cyan }
 function Ok([string]$m)   { Write-Host "[install] $m" -ForegroundColor Green }
@@ -107,7 +112,7 @@ if ($Uninstall) {
     Ok '卸载完成，重启 DSH 后生效'
 } else {
     # -------------------------------------------------------------- 安装
-    if ($pkg.Contains("`"$Plugin`": `"$Spec`"")) {
+    if ($pkg.Contains("`"$Plugin`": `"$Spec`"") -or $pkg.Contains("`"$Plugin`": `"link:") -or $pkg.Contains("`"$Plugin`": `"file:")) {
         Step 'package.json：已存在，跳过'
     } else {
         if (-not $pkg.Contains($depsAnchor)) { Fail "package.json 里找不到锚点：$($depsAnchor.Trim())" }
@@ -131,23 +136,30 @@ if ($Uninstall) {
         Ok 'pnpm-lock.yaml：已补 importers / packages / snapshots 三处'
     }
 
+    $isLink = $false
     if (Test-Path -LiteralPath $Dest) {
+        $isLink = [bool](Get-Item -LiteralPath $Dest -Force).LinkType
+    }
+    if ($isLink) {
+        Step "node_modules\$Plugin 是链接（由插件管理器 link: 安装），跳过复制，直接使用插件目录源文件"
+    } elseif (Test-Path -LiteralPath $Dest) {
         Step "node_modules\$Plugin 已存在，按 pnpm 语义删除重建"
-        if ((Get-Item -LiteralPath $Dest -Force).LinkType) { Fail "$Dest 是链接，拒绝递归删除" }
         Remove-Item -LiteralPath $Dest -Recurse -Force
     }
-    New-Item -ItemType Directory -Force -Path $Dest | Out-Null
-    foreach ($item in $CopyItems) {
-        $src = Join-Path $PluginDir $item
-        if (-not (Test-Path -LiteralPath $src)) { continue }
-        if ((Get-Item -LiteralPath $src) -is [System.IO.DirectoryInfo]) {
-            Copy-Item -LiteralPath $src -Destination $Dest -Recurse -Force
-        } else {
-            Copy-Item -LiteralPath $src -Destination $Dest -Force
+    if (-not $isLink) {
+        New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+        foreach ($item in $CopyItems) {
+            $src = Join-Path $PluginDir $item
+            if (-not (Test-Path -LiteralPath $src)) { continue }
+            if ((Get-Item -LiteralPath $src) -is [System.IO.DirectoryInfo]) {
+                Copy-Item -LiteralPath $src -Destination $Dest -Recurse -Force
+            } else {
+                Copy-Item -LiteralPath $src -Destination $Dest -Force
+            }
         }
+        $copied = (Get-ChildItem -LiteralPath $Dest -Recurse -File | Measure-Object).Count
+        Ok "node_modules\$Plugin：已复制 $copied 个文件"
     }
-    $copied = (Get-ChildItem -LiteralPath $Dest -Recurse -File | Measure-Object).Count
-    Ok "node_modules\$Plugin：已复制 $copied 个文件"
 
     # 副本一致性（edit/write 改源文件后必须重跑本脚本同步）
     $srcHash = (Get-FileHash -LiteralPath (Join-Path $PluginDir 'src\index.js') -Algorithm SHA256).Hash
@@ -170,6 +182,6 @@ $json = [System.IO.File]::ReadAllText($PkgPath) | ConvertFrom-Json
 "备份               : $bak"
 Write-Host ''
 if (-not $Uninstall) {
-    Ok '配置完成。下一步：重启 DSH，然后在卡住的会话里发一句「继续」验证恢复。'
+    Ok '配置完成。下一步：重启 DSH，然后在卡住的会话里发一句「继续」验证恢复。（首选方式是 DSH 插件管理器的 Add plugin / install_bundle，可免重启。）'
     Warn '若之后用 edit/write 改过插件源文件，必须重跑本脚本同步副本（否则 DSH 加载的还是旧代码）。'
 }

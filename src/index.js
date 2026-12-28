@@ -2,20 +2,26 @@
  * Image-count guard for image-capable DSH routes.
  *
  * Why this exists: `dsh-llm-pi-ai` bounds request images by base64 payload bytes
- * only (`maxRequestImageBytes`, 20 MiB by default) and has no per-count bound,
- * while some gateways (OpenCode Go verified 2026-09-29) hard-reject a request
- * carrying more than 20 images. The gateway answers with a plain
- * `INVALID_REQUEST` failure, not `IMAGE_OFFLOAD_REQUIRED`, so the shipped
- * `dsh-compaction-image-offload` executor never takes over: the step fails, and
- * every later step of that session fails the same way.
+ * (`maxRequestImageBytes`, 20 MiB by default) and, since DSH 0.4.0, also by a
+ * count (`maxRequestImages`, 50 by default). Some gateways enforce a much lower
+ * cap (OpenCode Go verified 2026-09-29: 20 images). A gateway answers with a
+ * plain `INVALID_REQUEST` failure, not `IMAGE_OFFLOAD_REQUIRED`, so neither the
+ * shipped `dsh-compaction-image-offload` executor nor the adapter's count
+ * budget takes over: the step fails, and every later step of that session
+ * fails the same way.
  *
- * What this does: on an `agent/request-error` waterfall entry whose failure text
- * names an image-count limit, it records one `image/offload` decision selecting
- * the oldest retained image occurrences — the same durable projection the
- * shipped executor uses, so placeholders, replay and token metering all follow
- * unchanged — and then retries the step. Each retry offloads at least one more
- * occurrence, so recovery terminates: either the request fits, or nothing
- * remains to offload and the original failure stays terminal.
+ * Note that lowering `maxRequestImages` on the provider row is the first thing
+ * to try on DSH >= 0.4.0; this plugin remains the fallback for gateways whose
+ * limit is not known in advance or whose wording/counting differs from the
+ * adapter's own budget.
+ *
+ * What this does: on an `agent/request-finish` waterfall entry whose failure
+ * text names an image-count limit, it records one `image/offload` decision
+ * selecting the oldest retained image occurrences — the same durable projection
+ * the shipped executor uses, so placeholders, replay and token metering all
+ * follow unchanged — and then retries the step. Each retry offloads at least
+ * one more occurrence, so recovery terminates: either the request fits, or
+ * nothing remains to offload and the original failure stays terminal.
  *
  * @module dsh-image-count-guard
  */
@@ -37,14 +43,21 @@ const DEFAULT_MAX_OFFLOAD_PER_RETRY = 80;
 
 /**
  * Failure-text shapes that name an image-count limit. Every pattern requires the
- * word "image" so an unrelated provider message can never trigger an offload.
+ * word "image" or "图片/图像" so an unrelated provider message can never trigger
+ * an offload. Both English and Chinese gateway wordings are recognized; when a
+ * new gateway wording appears, add one entry here.
  */
 const LIMIT_PATTERNS = [
 	/at most\s+(\d+)\s+images?/i,
-	/(?:maximum|max) of\s+(\d+)\s+images?/i,
+	/(?:maximum|max)(?:\s+(?:of|is|allowed|permitted))?\s+(\d+)\s+images?/i,
 	/no more than\s+(\d+)\s+images?/i,
 	/up to\s+(\d+)\s+images?/i,
+	/(?:more than|over|exceed(?:s|ed|ing)?)\s+(\d+)\s+images?/i,
+	/(\d+)\s+images?\s+(?:limit|maximum|max)\b/i,
 	/too many images?/i,
+	/最多(?:支持|允许|可上传|可发送|包含)?\s*(\d+)\s*张?\s*(?:图片|图像)/,
+	/(?:图片|图像)(?:数量|张数)?[^。\n]{0,12}(?:最多|不超过|不能超过|上限(?:为|是)?|限制为?)\s*(\d+)\s*张?/,
+	/(?:图片|图像)(?:数量|张数)?(?:过多|超限|超出限制|超过上限|超过限制)/,
 ];
 
 /**
@@ -55,7 +68,7 @@ const LIMIT_PATTERNS = [
  */
 export function matchImageLimit(message) {
 	if (typeof message !== 'string' || message.length === 0) return null;
-	if (!/image/i.test(message)) return null;
+	if (!/image|图片|图像/i.test(message)) return null;
 	for (const pattern of LIMIT_PATTERNS) {
 		const match = pattern.exec(message);
 		if (match === null) continue;
@@ -148,8 +161,14 @@ export function apply(ctx, config = {}) {
 	const safetyMargin = positiveInteger(config?.safetyMargin, DEFAULT_SAFETY_MARGIN, { allowZero: true });
 	const maxOffloadPerRetry = positiveInteger(config?.maxOffloadPerRetry, DEFAULT_MAX_OFFLOAD_PER_RETRY);
 
-	ctx.on('agent/request-error', ({ agent, failure }, next) => {
-		const matched = matchImageLimit(failure?.message);
+	ctx.on('agent/request-finish', ({ agent, reason, signal }, next) => {
+		// `agent/request-finish` fires for every attempt; only failed/aborted ones
+		// carry a failure to inspect. Anything else must pass straight through.
+		if (reason?.kind !== 'error' && reason?.kind !== 'aborted') return next();
+		// A cancelled turn is not ours to retry; the loop discards it anyway.
+		if (signal?.aborted) return next();
+
+		const matched = matchImageLimit(reason.failure?.message);
 		if (matched === null) return next();
 
 		const session = agent?.session;

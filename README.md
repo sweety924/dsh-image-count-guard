@@ -6,9 +6,18 @@
 
 A fallback plugin for DSH visual-model sessions that hit an image-count limit.
 
+> **0.2.0 — DSH 0.4.0-rc.1 compatibility.** DSH 0.3.0-rc.4 removed the
+> `agent/request-error` waterfall; this release listens to `agent/request-finish`,
+> reads the failure from `reason.failure`, and passes through successful or
+> cancelled attempts. `engines.dsh` is now `^0.4.0-rc.1`. On DSH >= 0.4.0 you can
+> also set `maxRequestImages: 20` (and optionally `imageOffloadCountQuantum`) on
+> the provider row in `cordis.patch.yml` to let the adapter's native count budget
+> offload *before* sending; this plugin remains the fallback for gateways whose
+> cap is unknown or whose rejection wording cannot be configured in advance.
+
 ## The problem it solves
 
-An upstream gateway may enforce a hard cap on the number of images in a single request (measured on OpenCode Go: **20 images**). The `dsh-llm-pi-ai` adapter, however, budgets images **purely by base64 bytes** (`maxRequestImageBytes`, 20 MiB by default), with no budget for image count, so:
+An upstream gateway may enforce a hard cap on the number of images in a single request (measured on OpenCode Go: **20 images**). `dsh-llm-pi-ai` budgets images by base64 bytes (`maxRequestImageBytes`, 20 MiB by default); before DSH 0.4.0 it had no count budget at all, and its count budget (`maxRequestImages`) still defaults to **50**, above many gateways' limits. So:
 
 1. images accumulate in the session history until there are 36 of them (11.79 MiB raw / roughly 15.72 MiB as base64);
 2. after switching to a visual model (`opencode-go/deepseek-v4.1-flash`), 15.72 MiB < 20 MiB, so the adapter considers the request fine and sends all 36 images inline;
@@ -18,9 +27,13 @@ An upstream gateway may enforce a hard cap on the number of images in a single r
 
 ## What it does
 
-It hooks into the `agent/request-error` waterfall:
+It hooks into the `agent/request-finish` waterfall (DSH >= 0.3.0-rc.4; this
+release targets DSH 0.4.0-rc.1):
 
-- when the failure text matches an image-count limit (`at most N images` / `maximum of N images` / `no more than N images` / `up to N images` / `too many images`, and the word "image" must appear);
+- it first passes through every attempt whose `reason.kind` is not `error` or
+  `aborted` (successful responses, tool calls), every attempt whose turn signal
+  is already aborted, and failures that are not about image count;
+- when the failure text matches an image-count limit (`at most N images` / `maximum of N images` / `max N images` / `no more than N images` / `up to N images` / `too many images` / `N images limit`, or Chinese forms such as `最多支持 20 张图片` / `图片数量不能超过 20 张` / `图片数量超限`; the text must name images, so an unrelated error can never trigger);
 - it counts the total number of image occurrences on the current surface that are **not yet omitted**, `total`;
 - it records an `image/offload` decision, picking the oldest `max(1, total - (limit - safetyMargin))` occurrences in model request order;
 - it returns `{ kind: 'retry' }`, and the step is retried (without spending the provider retry budget).
@@ -37,6 +50,14 @@ It reuses the same official `image/offload` projection, so placeholder text, rep
 Both write the same kind of `image/offload` event, so they do not conflict. This plugin does not depend on the official handler's registration order, only on the `image/offload` projection being registered; if the projection is not registered (the official plugin is disabled), `append` throws, and the plugin catches that and hands the failure back downstream without side effects.
 
 ## Installation
+
+Requires DSH **0.4.0-rc.1** (declared in `engines.dsh`).
+
+Preferred: install this directory from DSH's **Plugins → Add plugin** (or
+`plugin_manager` `install_bundle` with the absolute directory path). The plugin
+manager writes the profile and activates the bundle without a restart.
+
+Fallback (manual, offline):
 
 ```powershell
 # run this from the cloned repository directory
@@ -56,6 +77,11 @@ Uninstall:
 pwsh -File .\install.ps1 -Uninstall
 ```
 
+If the plugin was installed by the plugin manager as a `link:` dependency,
+`install.ps1` detects that and only verifies the existing installation; remove
+such an installation through the plugin manager (or `plugin_manager`
+`remove_bundle`) rather than `install.ps1 -Uninstall`.
+
 ## Configuration (optional)
 
 No configuration is needed by default. When you do need it, override by id in the profile's `cordis.patch.yml`:
@@ -71,9 +97,10 @@ No configuration is needed by default. When you do need it, override by id in th
 ## Verification
 
 1. Static: at the end, `install.ps1` prints four checks: deps / bundles / node_modules / lock.
-2. Offline unit tests: `node --test test/guard.test.mjs` (11 cases covering matching, selection, the upper bound on convergence rounds, and the no-side-effect boundary).
+2. Offline unit tests: `node --test test/guard.test.mjs` (16 cases covering the `agent/request-finish` event shape, successful/aborted pass-through, English and Chinese matching, selection, the upper bound on convergence rounds, and the no-side-effect boundary). In a sandboxed host where `node --test` cannot spawn a child process (`spawn EPERM`), run `node test/guard.test.mjs` directly — `node:test` runs the same cases in-process.
 3. Assembly check (optional): mount the plugin into a temporary profile and run `--dump-config` to confirm the entry is assembled. Measured output contains `# == dsh-image-count-guard` / `- id: image-count-guard`, exit code 0.
 4. Live: after restarting, open the stuck session and send "continue". With the plugin active, that session records an `image/offload` event, and the next request succeeds.
+5. Real-runtime integration (optional, DSH 0.4.0-rc.1): `test/runtime-integration.mjs` builds a real Session through the installed Cordis + SessionStore + official `image/offload` projection and dispatches `agent/request-finish`; measured on 0.4.0-rc.1: 36 images → one `image/offload` decision → 18 retained → `{ kind: 'retry' }`, then the ≤20-image request passes through. Run with `DSH_INSTALL_DIR` pointing at the `@deepseek-ai/dsh` package directory and Electron as Node.
 
 ## Diagnostics tool
 
@@ -98,5 +125,10 @@ The second row is why this plugin exists: an image count over the limit has noth
 ## Known limits
 
 - **Offloading cannot be undone**: an omitted image appears as placeholder text from then on (including a read-only path to the attachment), which is inherent to the official `image/offload` semantics. If you need to see the image again, have the model call `read_image` once more.
-- The error text must be in English and contain both `image` and a quantity phrase; when a new gateway wording appears, add an entry to `LIMIT_PATTERNS` in `src/index.js`.
-- After changing `src/index.js` you must re-run `install.ps1` to sync the node_modules copy, otherwise DSH keeps loading the old code.
+- Matching is word-based and covers the common English and Chinese phrasings listed above; when a new gateway wording appears, add an entry to `LIMIT_PATTERNS` in `src/index.js`.
+- After changing `src/index.js` in a manually copied installation, re-run `install.ps1` to sync the `node_modules` copy; with a plugin-manager `link:` install the profile loads this directory directly (recompose or restart DSH to pick up changes).
+- Setting `maxRequestImages` on the provider row is preferred when the gateway's
+  count limit is fixed and known: it avoids one failed request and one wasted
+  attempt. This plugin still catches gateways that reject with a plain error
+  instead of `IMAGE_OFFLOAD_REQUIRED`, or whose effective limit differs from the
+  configured count.

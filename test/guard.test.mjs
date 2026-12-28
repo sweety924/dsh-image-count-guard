@@ -5,6 +5,15 @@ import { apply, countRetainedImages, matchImageLimit, selectOldestImages } from 
 
 const REAL_FAILURE = '400: {"type":"invalid_request_error","message":"Upstream request failed: [invalid_request_error] a request may include at most 20 images"}';
 
+/** DSH >= 0.3.0-rc.4 的 agent/request-finish 失败载荷。 */
+function failedPayload(agent, failure) {
+	return {
+		agent,
+		reason: { kind: 'error', failure: { code: 'INVALID_REQUEST', message: REAL_FAILURE, ...failure } },
+		signal: new AbortController().signal,
+	};
+}
+
 /** 造一个会话替身：append('image/offload') 像真实投影那样就地标记 offloaded。 */
 function makeSession(entries) {
 	const appended = [];
@@ -47,12 +56,17 @@ function makeEntries(eventCount, imagesPerEvent) {
 
 function makeCtx() {
 	let handler;
+	let eventName;
 	const logs = [];
 	return {
 		on(name, fn) {
-			if (name === 'agent/request-error') handler = fn;
+			eventName = name;
+			handler = fn;
 		},
 		logger: { info: (message) => logs.push(message), warn: (message) => logs.push(message) },
+		eventName() {
+			return eventName;
+		},
 		invoke(payload, next = () => Promise.resolve(undefined)) {
 			return handler(payload, next);
 		},
@@ -60,15 +74,34 @@ function makeCtx() {
 	};
 }
 
+test('挂载在 agent/request-finish，而不是已移除的 agent/request-error', () => {
+	const ctx = makeCtx();
+	apply(ctx);
+	assert.equal(ctx.eventName(), 'agent/request-finish');
+});
+
 test('matchImageLimit 认得上游真实报错并取出上限', () => {
 	assert.deepEqual(matchImageLimit(REAL_FAILURE), { limit: 20 });
 	assert.deepEqual(matchImageLimit('Upstream request failed: too many images'), { limit: undefined });
 	assert.deepEqual(matchImageLimit('your request may include a maximum of 8 images'), { limit: 8 });
+	assert.deepEqual(matchImageLimit('max 20 images allowed'), { limit: 20 });
+	assert.deepEqual(matchImageLimit('maximum is 10 images per request'), { limit: 10 });
+	assert.deepEqual(matchImageLimit('no more than 16 images'), { limit: 16 });
+	assert.deepEqual(matchImageLimit('exceeds the 20 images limit'), { limit: 20 });
+});
+
+test('matchImageLimit 认得出自建网关的中文报错', () => {
+	assert.deepEqual(matchImageLimit('请求失败：最多支持 20 张图片'), { limit: 20 });
+	assert.deepEqual(matchImageLimit('图片数量不能超过 20 张'), { limit: 20 });
+	assert.deepEqual(matchImageLimit('图片上限为 12 张'), { limit: 12 });
+	assert.deepEqual(matchImageLimit('图片数量过多，请减少后重试'), { limit: undefined });
+	assert.deepEqual(matchImageLimit('图像超限'), { limit: undefined });
 });
 
 test('matchImageLimit 不把无关失败当成图片超限', () => {
 	assert.equal(matchImageLimit('400: {"error":{"message":"context length exceeded"}}'), null);
 	assert.equal(matchImageLimit('image generation is disabled'), null);
+	assert.equal(matchImageLimit('图片生成已关闭'), null);
 	assert.equal(matchImageLimit(undefined), null);
 	assert.equal(matchImageLimit(''), null);
 });
@@ -90,7 +123,7 @@ test('36 张图 + 上限 20 → 卸载 18 张并重试本步', async () => {
 	apply(ctx);
 
 	assert.equal(countRetainedImages(session, session.surface.nodes), 36);
-	const action = await ctx.invoke({ agent: { session }, failure: { code: 'INVALID_REQUEST', message: REAL_FAILURE } });
+	const action = await ctx.invoke(failedPayload({ session }, {}));
 
 	assert.deepEqual(action, { kind: 'retry' });
 	assert.equal(session.appended.length, 1);
@@ -113,7 +146,7 @@ test('持续 400 时收敛：反复重试直到全部省略，然后交回下游
 
 	let retries = 0;
 	for (;;) {
-		const action = await ctx.invoke({ agent: { session }, failure: { code: 'INVALID_REQUEST', message: REAL_FAILURE } }, next);
+		const action = await ctx.invoke(failedPayload({ session }, {}), next);
 		if (action?.kind !== 'retry') break;
 		retries += 1;
 		assert.ok(retries <= 40, '重试次数不应失控');
@@ -123,6 +156,65 @@ test('持续 400 时收敛：反复重试直到全部省略，然后交回下游
 	assert.equal(countRetainedImages(session, session.surface.nodes), 0);
 });
 
+test('成功的请求（非 error/aborted finish）原样交给下游', async () => {
+	const entries = makeEntries(18, 2);
+	const session = makeSession(entries);
+	const ctx = makeCtx();
+	apply(ctx);
+
+	let nextCalls = 0;
+	const action = await ctx.invoke(
+		{ agent: { session }, reason: { kind: 'stop' }, signal: new AbortController().signal },
+		() => {
+			nextCalls += 1;
+			return Promise.resolve(undefined);
+		},
+	);
+	assert.equal(action, undefined);
+	assert.equal(nextCalls, 1);
+	assert.equal(session.appended.length, 0);
+});
+
+test('已取消的请求（signal.aborted）不重试', async () => {
+	const entries = makeEntries(18, 2);
+	const session = makeSession(entries);
+	const ctx = makeCtx();
+	apply(ctx);
+
+	const controller = new AbortController();
+	controller.abort();
+	let nextCalls = 0;
+	const action = await ctx.invoke(
+		{ agent: { session }, reason: { kind: 'aborted', failure: { message: REAL_FAILURE } }, signal: controller.signal },
+		() => {
+			nextCalls += 1;
+			return Promise.resolve(undefined);
+		},
+	);
+	assert.equal(action, undefined);
+	assert.equal(nextCalls, 1);
+	assert.equal(session.appended.length, 0);
+});
+
+test('旧版 request-error 载荷（无 reason）不会被误当成失败', async () => {
+	const entries = makeEntries(18, 2);
+	const session = makeSession(entries);
+	const ctx = makeCtx();
+	apply(ctx);
+
+	let nextCalls = 0;
+	const action = await ctx.invoke(
+		{ agent: { session }, failure: { code: 'INVALID_REQUEST', message: REAL_FAILURE } },
+		() => {
+			nextCalls += 1;
+			return Promise.resolve(undefined);
+		},
+	);
+	assert.equal(action, undefined);
+	assert.equal(nextCalls, 1);
+	assert.equal(session.appended.length, 0);
+});
+
 test('错误文本与图片无关时直接交回下游，不做任何省略', async () => {
 	const entries = makeEntries(18, 2);
 	const session = makeSession(entries);
@@ -130,7 +222,7 @@ test('错误文本与图片无关时直接交回下游，不做任何省略', as
 	apply(ctx);
 
 	let nextCalls = 0;
-	await ctx.invoke({ agent: { session }, failure: { code: 'RATE_LIMIT', message: '429 too many requests' } }, () => {
+	await ctx.invoke(failedPayload({ session }, { code: 'RATE_LIMIT', message: '429 too many requests' }), () => {
 		nextCalls += 1;
 		return Promise.resolve(undefined);
 	});
@@ -146,7 +238,7 @@ test('历史里没有图片时交回下游', async () => {
 	apply(ctx);
 
 	let nextCalls = 0;
-	await ctx.invoke({ agent: { session }, failure: { message: REAL_FAILURE } }, () => {
+	await ctx.invoke(failedPayload({ session }, {}), () => {
 		nextCalls += 1;
 		return Promise.resolve(undefined);
 	});
@@ -160,7 +252,7 @@ test('统计值已在上限内仍被拒时，按一半推进，保证恢复能�
 	const ctx = makeCtx();
 	apply(ctx);
 
-	const action = await ctx.invoke({ agent: { session }, failure: { message: REAL_FAILURE } });
+	const action = await ctx.invoke(failedPayload({ session }, {}));
 	assert.deepEqual(action, { kind: 'retry' });
 	assert.equal(countRetainedImages(session, session.surface.nodes), 4);
 });
@@ -175,7 +267,7 @@ test('统计值已在上限内时的收敛轮数受控', async () => {
 	let rounds = 0;
 	for (;;) {
 		rounds += 1;
-		const action = await ctx.invoke({ agent: { session }, failure: { message: REAL_FAILURE } }, () => Promise.resolve(undefined));
+		const action = await ctx.invoke(failedPayload({ session }, {}), () => Promise.resolve(undefined));
 		if (action?.kind !== 'retry') break;
 		assert.ok(rounds <= 12, `收敛轮数应受控，实际 ${rounds}`);
 	}
@@ -192,7 +284,7 @@ test('投影未注册（append 抛错）时保持失败终态', async () => {
 	apply(ctx);
 
 	let nextCalls = 0;
-	const action = await ctx.invoke({ agent: { session }, failure: { message: REAL_FAILURE } }, () => {
+	const action = await ctx.invoke(failedPayload({ session }, {}), () => {
 		nextCalls += 1;
 		return Promise.resolve(undefined);
 	});
